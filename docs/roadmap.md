@@ -39,7 +39,7 @@
 ### 既有挂账
 
 - [ ] **Maven Central 发布**（BUG-010，最高优先）：组件未发仓导致 backend Docker 全新构建断链
-- [ ] lock：fail-fast 可选开关（OBS-107——DB 故障恢复瞬间互斥击穿窗口的保守选项）
+- [x] lock：fail-fast 可选开关（OBS-107——DB 故障恢复瞬间互斥击穿窗口的保守选项）——0.3.0 以 `starsite.lock.fail-open=false` 交付
 - [ ] sequence：K8s StatefulSet 序号直取（有状态集场景免租约）
 - [ ] sequence：运维能力（SequenceAdminClient——与 LockAdminClient 同模式）
 - [ ] async-command：深分页游标化（与 Phase 2 admin 聚合分页一并交付）

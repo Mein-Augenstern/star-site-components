@@ -22,39 +22,39 @@
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-sequence-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 
 <!-- ② 按需引（用哪个引哪个） -->
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-lock-spring-boot-starter</artifactId>        <!-- 分布式锁 -->
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-async-command-spring-boot-starter</artifactId> <!-- 异步命令 -->
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-schedule-spring-boot-starter</artifactId>     <!-- 定时任务恰一 -->
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-idempotent-spring-boot-starter</artifactId>   <!-- API 幂等键 -->
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-quota-spring-boot-starter</artifactId>        <!-- 余额型配额 -->
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-tuner-spring-boot-starter</artifactId>        <!-- 线程池治理 -->
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 
@@ -166,7 +166,9 @@ starsite:
 | `mode` | mysql | `mysql` / `redis` |
 | `table-name` | starsite_lock | mysql 锁表名 |
 | `ttl-ms` | 30000 | 持锁 TTL（持锁者崩溃后最长一个 TTL 让位） |
-| `redis-key-prefix` | starsite:lock: | redis 键前缀 |
+| `owner-id` | 应用名@主机名:pid#随机串 | 持锁者标识，缺省逐进程唯一（容器内各副本互不重入）；仅需要跨实例逻辑重入时才显式配 |
+| `fail-open` | true | 存储异常时放行（默认）；`false`=原样抛出异常（fail-closed，互斥是正确性前提的场景用） |
+| `redis-key-prefix` | starsite:lock: | redis 锁键前缀 |
 | `watchdog-enabled` | false | 看门狗自动续期（长任务建议开） |
 
 #### schedule（`starsite.schedule.*`）
@@ -373,7 +375,9 @@ class PoolConfig {
 - [ ] 连接池容量公式：实例数 × 池上限 ≤ MySQL max_connections
 - [ ] K8s 探针分离：liveness 用进程级、readiness 用分组 health（避免 DB 抖动连环重启）
 - [ ] async-command `retention-enabled: true`（终态行无限累积——OBS-111）
-- [ ] lock 关键业务加幂等兜底（fail-open 击穿窗口——OBS-107）
+- [ ] lock 关键业务：任务体幂等兜底（默认 fail-open，故障恢复瞬间有击穿窗口——OBS-107），
+      或直接设 `fail-open: false`（存储异常即拒绝，不再放行）
+- [ ] 没有显式配 `owner-id`——缺省值已逐进程唯一；只有确实需要多个实例共享同一份重入计数时才配
 - [ ] 多实例 `worker-id` 各不相同（standalone 形态）
 
 ## 8. 组件深入文档
@@ -387,4 +391,4 @@ class PoolConfig {
 
 ---
 
-*版本：0.2.3 · JDK 8+ · Spring Boot 2.7.x / 3.x 双兼容 · 有问题先看 §6 FAQ，再查各组件深入文档。*
+*版本：0.3.0 · JDK 8+ · Spring Boot 2.7.x / 3.2.x · 有问题先看 §6 FAQ，再查各组件深入文档。*

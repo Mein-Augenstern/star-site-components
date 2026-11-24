@@ -22,6 +22,12 @@ Redis 类不在 classpath 即抛异常——即使 `mode=mysql` 根本不走 Red
 - Sequence：同构处理——主 Bean 排除 Redis，嵌套 `SequenceRedisConfig` 接管
 - **原则沉淀**：auto-configuration 的主配置类方法签名不引用可选依赖的类型；
   可选形态一律走嵌套 `@ConditionalOnClass` 配置类（Spring Boot 官方同款模式）
+- **0.3.0 补账**：后建的 idempotent / quota starter 在主配置类方法签名里重现了同一写法
+  （`ObjectProvider<StringRedisTemplate>`）——不引 Redis 依赖的 MySQL 消费方启动即崩
+  （Boot 2.7 与 3.2 均复现）。已改为"自有类型工厂 + 嵌套 `@ConditionalOnClass` 配置类"，
+  lock 的 `mode=redis` 缺依赖也补了明确报错（此前只报"缺少 LockClient Bean"）。回归用例在
+  `examples/consumer-verify`（无 Redis 依赖启动 + 显式 redis 形态缺依赖的报错指引），
+  由 CI 矩阵常驻守护
 
 ### BUG-002 [P2] MyBatisMysqlWorkerIdAllocator 回绕重取号静默默认 workerId=1
 
@@ -211,6 +217,9 @@ Tomcat 线程被慢性占用，actuator/health 挂死（编排器将判 Pod 不�
 
 **建议**：lock.md 已声明 fail-open 语义；生产建议补两点——业务侧幂等兜底 + 可考虑
 `fail-fast` 可选开关（争锁异常时返回 false 拒绝而非放行，牺牲可用性保互斥）。
+
+**落地（0.3.0）**：`starsite.lock.fail-open=false` 即上述开关——争锁异常原样抛出
+（调用方按"未获锁"处理），db 与 redis 形态同契约。redis 形态自 0.2.3 之后起默认同样放行。
 
 ### OBS-108 [P2] actuator/health 挂死是编排级联故障的引信
 

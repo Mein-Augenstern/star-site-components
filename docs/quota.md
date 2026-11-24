@@ -63,7 +63,7 @@ class LoanService {
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-quota-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 

@@ -56,7 +56,7 @@ Stripe 的 idempotency key 语义是完整答案：**重复请求回放首次成
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-idempotent-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 ```
 

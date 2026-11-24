@@ -189,3 +189,43 @@ sequence 的 `allocator.mysql` / `allocator.redis` / `allocator.standalone`。
 3. Memory 审计重包装走 12 参构造器丢队列字段——重包装必须走最新全参构造
 4. 自适应命中但审计 source 仍标 SCHEDULE——TargetResolution(preset, source) 把
    实际来源随解析结果带回，requested source 只是默认值
+
+## D18 · 0.3.0 评审落地：缺省标识逐进程唯一 + 故障策略可选 + 可选依赖隔离 + 许可出处（2026-11-24）
+
+**背景**：以开源架构师 / 审核人双视角对仓库做了一轮评审，以下四项决策随之落地。
+
+**1. 锁的缺省持有者标识必须逐进程唯一**
+**决策**：缺省值为 `应用名@主机名:pid#随机串`（`LockOwnerIds`）。
+**为什么**：标识是重入计数的粒度——标识相同的实例互相重入、不互斥。旧缺省值"应用名@pid"
+在容器内各副本相同（PID 通常都是 1），实测两个实例同时持有同一把锁，`@StarsiteScheduled`
+的恰一执行随之失效。**代价**：进程重启后新进程不能重入旧进程遗留的锁（须等 TTL）——
+旧进程若还活着本就该被互斥。
+
+**2. 故障策略成为配置（`starsite.lock.fail-open`，默认 true）**
+**决策**：db / redis 同契约；`false` 时争锁异常原样抛出（fail-closed），unlock 始终只告警。
+**为什么**：放行还是拒绝是业务的取舍，不该由组件写死。此前把 Redis 从"抛异常"改为
+"放行"，统一契约的方向是对的，但方向本身应当可选——互斥是正确性前提的场景需要拒绝。
+
+**3. 可选依赖隔离的统一模式**
+**决策**：主配置类的方法签名只引用自有类型；可选形态走嵌套 `@ConditionalOnClass`
+配置类；缺依赖时以字符串类名判定并给出明确报错。
+**为什么**：Spring 解析 @Bean 方法签名时会解析泛型实参与参数的真实类型，可选依赖不在
+classpath 即抛 TypeNotPresentException。BUG-001 已为 lock / sequence 立下这条原则，但后建的
+idempotent / quota 重现了同一写法——原则只对写进检查表的组件生效。现对全部支持 Redis 的
+组件落地，并由 `examples/consumer-verify` 的"无 Redis 依赖启动"用例常驻守护。
+
+**4. 可变容量队列改为独立实现（D17 修订）**
+**决策**：`ResizableCapacityLinkedBlockingQueue` 改为"JDK 无界 LinkedBlockingQueue
+（只调用公开 API）+ 准入锁"的独立实现。
+**为什么**：D17 的队列是 OpenJDK LinkedBlockingQueue（GPLv2+CE）的逐行移植，文件头却只有
+Apache-2.0、仓库无 NOTICE——许可出处与声明不一致，且版权标识被替换后法务扫描工具也无法
+识别。独立实现不复制 JDK 源码、类名中的 Linked 仍然属实，自定义并发代码约百行
+（生产者在准入锁内完成"判定未满 + 入队"）。D17 的四个编码期实证保留为历史记录
+（两锁结构已不再使用）。
+**沉淀原则**：引入第三方源码（含 JDK）前先确认许可并保留出处声明；需要保持纯
+Apache-2.0 的仓库，优先选择组合或独立实现，而不是移植。
+
+**5. 保证来自机器而非声明**
+"JDK 8 可用"由 `enforceBytecodeVersion`（validate 阶段拦截 Java 9+ 字节码依赖）与 CI
+消费方矩阵（真实 JDK 8 启动 Spring 上下文）共同守住；Boot 3.x 兼容性的证据口径是
+"3.2.4 实测"，不做更宽的声明。门禁自身须用坏例验证过才算数。

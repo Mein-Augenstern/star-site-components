@@ -120,9 +120,11 @@ curl -X POST .../tuner/reload   # 立即生效（与自动轮询同一路径，�
 
 ### 6.1 可变容量队列（美团方案）
 
-`ResizableCapacityLinkedBlockingQueue`（OpenJDK 两锁算法拷贝，capacity 改 volatile +
-setCapacity）：给 TPE 提供运行时可调背压水位。构造池时用它，预案带 `queueCapacity`
-即热调——**收缩=软水位线**（已入队元素不丢弃，仅拒新元素直至消化到新容量）。
+`ResizableCapacityLinkedBlockingQueue`（独立实现：JDK 无界 `LinkedBlockingQueue` 作节点
+容器，容量约束由准入锁承担——生产者在锁内完成"判定未满 + 入队"，只调用 JDK 公开 API，
+不含 JDK 源码，全库保持纯 Apache-2.0）：给 TPE 提供运行时可调背压水位。构造池时用它，
+预案带 `queueCapacity` 即热调——**收缩=软水位线**（已入队元素不丢弃，仅拒新元素直至
+消化到新容量）。
 
 ```java
 // 受管池用可变容量队列

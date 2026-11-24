@@ -143,7 +143,7 @@ CREATE TABLE schedule_run_log (
 | **看门狗续期** | lockTtlSeconds 是下限不是死线；长任务自动续期，跑完/崩溃才放 | WatchdogLockClient 既有 |
 | **misfire** | `SKIP`：错过就错过（默认，幂等数据任务安全）；`RUN_ONCE`：启动时对比 run_log 最近成功 trigger_time 与 cron 推算，缺的补跑一次（只补一次，不回放） | invest 已知取舍"不回跑"在此升级为可选 |
 | **时区** | zone 默认 Asia/Shanghai 写死在注解默认值——**容器 UTC 陷阱**（hour=20 实际凌晨 4 点触发）实证过两次（S09 + 部署脚本），产品化即默认正确 | invest S09 |
-| **fail-open** | 决策层继承 lock DB 形态 fail-open：锁存储异常时放行执行 → **契约：任务体必须幂等**（写进 javadoc 与 README，极端双跑可容忍；数据面幂等 = 与 invest 同取舍） | lock D 决策 |
+| **故障策略** | 决策层继承 lock 的故障策略（默认 fail-open：锁存储异常时放行执行 → **契约：任务体必须幂等**；`starsite.lock.fail-open=false` 时异常上抛、本轮不执行） | lock D 决策 |
 | **手动触发** | triggerNow 与定时触发共用锁与流水，天然防"手动+定时撞车" | invest 手动拉数不参与锁的教训 |
 | **异常吞噬** | 任务抛异常 → FAILED + error 详情 + 不打断调度线程；下一轮照常 | async-command 同语义 |
 

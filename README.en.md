@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/Mein-Augenstern/star-site-components/actions/workflows/ci.yml/badge.svg)](https://github.com/Mein-Augenstern/star-site-components/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Java](https://img.shields.io/badge/Java-17+-orange.svg)](https://openjdk.org/projects/jdk/17/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2+-brightgreen.svg)](https://spring.io/projects/spring-boot)
+[![Java](https://img.shields.io/badge/Java-8%2B-orange.svg)](https://openjdk.org/projects/jdk8u/)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.7%20%7C%203.2-brightgreen.svg)](https://spring.io/projects/spring-boot)
 
 **[中文](README.md)**
 
-Lightweight distributed components for Spring Boot 3 — **DB-first, only needs MySQL**.
+Lightweight distributed components for Spring Boot — **DB-first (MySQL), with Redis and in-memory stores**.
 
 Seven production-proven components that compose together:
 
@@ -31,14 +31,15 @@ starsite-quota ─────────► starsite-quota-spring-boot-starter
 starsite-tuner ─────────► starsite-tuner-spring-boot-starter
 ```
 
-- JDK 17+ · Spring Boot 3.2+ · Zero Lombok in core · Apache-2.0
+- **JDK 8+** · Spring Boot **2.7.x / 3.2.x** (artifacts are `--release 8` bytecode; building from source needs JDK 11+) · Zero Spring Boot / Lombok in core · Apache-2.0
 
 | JDK | Supported | Note |
 |---|---|---|
-| 17 | ✅ | Minimum (Spring Boot 3 requirement) |
-| 21 | ✅ | Recommended |
-| 8/11 | ❌ | Requires Spring Boot 2.x (not supported) |
-- **319 unit tests** + Testcontainers MySQL integration tests
+| 8 | ✅ | Baseline; CI runs the consumer end-to-end tests on a real JDK 8 |
+| 11 / 17 / 21 | ✅ | Same artifacts |
+
+- **344 unit tests** + Testcontainers MySQL integration tests + a consumer end-to-end matrix
+  (Boot 2.7 × JDK 8, Boot 3.2 × JDK 21, each with and without Redis on the classpath)
 - **Internal adoption & extension**: [docs/extension.md](docs/extension.md) — three integration channels (config-swap / dialect Bean / SPI impl) + bean-yield mechanism + per-component extension point inventory
 - Production-proven in [star-site-backend](https://github.com/Mein-Augenstern/star-site-backend) (12 microservices, 18 containers)
 
@@ -69,35 +70,47 @@ git clone https://github.com/Mein-Augenstern/star-site-components.git
 cd star-site-components && ./mvnw install -DskipTests
 ```
 
-**Add dependencies:**
+**Add dependencies (current version 0.3.0):**
 
 ```xml
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-sequence-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-async-command-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-lock-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-schedule-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
 </dependency>
 <dependency>
     <groupId>com.xp.starsite</groupId>
     <artifactId>starsite-idempotent-spring-boot-starter</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
+</dependency>
+<dependency>
+    <groupId>com.xp.starsite</groupId>
+    <artifactId>starsite-quota-spring-boot-starter</artifactId>
+    <version>0.3.0</version>
+</dependency>
+<dependency>
+    <groupId>com.xp.starsite</groupId>
+    <artifactId>starsite-tuner-spring-boot-starter</artifactId>
+    <version>0.3.0</version>
 </dependency>
 ```
+
+None of the starters requires Redis on the classpath unless you select a Redis store.
 
 ```yaml
 starsite:
@@ -125,7 +138,8 @@ For no-DB gateway: set `starsite.async-command.enabled=false` + `starsite.lock.e
 | SQL externalized to XML | DBAs can audit; dialect switching without Java changes |
 | Index completeness tests | Unit tests assert PK + unique indexes exist (DDL drift caught at CI) |
 | List/detail column separation | TEXT columns (64KB payload) excluded from list queries |
-| Fail-open on lock errors | Better to have competing instances than a stalled system — note: a **mutex-breach window exists at DB recovery** (fault-injection verified); business side should stay idempotent or use redis mode |
+| Failure policy on lock errors | Default `fail-open`: a storage error lets the call through (better competing instances than a stalled system). Note: a **mutex-breach window exists at DB recovery** (fault-injection verified), so the business side should stay idempotent. Same contract for the DB and Redis stores. Set `starsite.lock.fail-open=false` for `fail-closed` — the exception propagates and the caller treats it as "lock not acquired" |
+| Unique default lock owner | The default owner id (`app@host:pid#nonce`) is unique per process, so replicas that share a PID (containers) do not re-enter each other's locks. Set `starsite.lock.owner-id` only when cross-instance logical reentrancy is wanted |
 
 Full decision log: [docs/design.md](docs/design.md)
 
@@ -143,10 +157,14 @@ Full data: [benchmark report](docs/benchmark-report.html) · [full-benchmark.md]
 
 ## Build & Test
 
+Building from source needs **JDK 11+** (Spotless plugin requirement); the artifacts are Java 8 bytecode.
+
 ```bash
-./mvnw verify          # Spotless + all unit tests
+./mvnw verify          # bytecode floor (dependency class version <= Java 8) + Spotless + all unit tests
 ./mvnw verify -Pit     # + Testcontainers MySQL integration tests
 ./mvnw spotless:apply  # Auto-fix style
+# consumer end-to-end verification (can run on a real JDK 8):
+mvn install -DskipTests && mvn -f examples/consumer-verify/pom.xml test
 ```
 
 ## Contributing

@@ -5,11 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] — 2026-11-24
 
-五/六/七号组件（idempotent/quota/tuner）落地 + 全组件扩展口子统一 + 伴随的构建改进（schedule 组件 2026-11 交付一并归入本段）。
+七组件齐备（idempotent / quota / tuner 落地）+ JDK 8 基线 + 一轮开源评审的全部整改。
+相对 0.2.3：运行基线由 JDK 17 降为 JDK 8，新增三个组件，含两处行为变更（见 Changed）。
 
 ### Fixed
+- **锁的缺省持有者标识在容器内跨副本相同（互斥失效）**：缺省值为"应用名@pid"，容器内
+  各副本的 Java 进程 PID 相同 → 全部副本被判为同一持有者而互相重入。实测同一应用的两个
+  实例可同时持有同一把锁，`@StarsiteScheduled` 的恰一执行随之失效。改为
+  `应用名@主机名:pid#随机串`（`LockOwnerIds`），逐进程唯一；显式配置 `owner-id` 的行为
+  不变。**升级注意**：滚动升级期间新版本进程不能重入旧版本进程遗留的锁，须等其 TTL
+  （默认 30s）过期
+- **不引 Redis 依赖的消费方启动即崩**：idempotent / quota starter 的主配置类方法签名直接
+  引用 `StringRedisTemplate`——Spring 解析 @Bean 方法签名时该类型不在 classpath 即抛
+  `TypeNotPresentException`，哪怕 store 不是 redis（Boot 2.7 与 3.2 均复现；BUG-001 同型
+  问题的漏改）。改为"自有类型工厂 + 嵌套 `@ConditionalOnClass` 配置类"；此外
+  `lock.mode=redis` / `idempotent.store=redis` / `quota.store=redis` 缺依赖时均给出
+  指明依赖的明确报错（lock 此前只报"缺少 LockClient Bean"）
+- **看门狗重入时误停续期**：`WatchdogLockClient` 的内层 unlock 无条件停止看门狗，外层仍在
+  临界区却不再续期——长任务超 TTL 后锁被其他实例抢占。改为重入深度计数、归零才停；
+  续期任务按状态对象身份拆卸（续期失败与同进程重抢交错时不再误拆新持有者的续期）；
+  并发首抢恰一注册
+- **幂等等待路径误耗竞态轮次**：在飞等待的轮询轮占用了 MAX_ATTEMPTS（16），动作超过
+  约 1.6s 时并发请求等不到 CONFLICT 先抛 IllegalStateException。等待轮不再计数，
+  仅由等待窗口约束
+- **sequence 取号零行静默返回**：`__global__` 计数行缺失时 UPDATE 影响 0 行，
+  `LAST_INSERT_ID()` 读回 0 或连接池陈旧值，多服务同号（JDBC 与 MyBatis 两种分配器）。
+  改为显式拒绝并给出播种指引
+- **schedule 同实例双提交**：inFlight 标记为 check-then-act，手动触发与定时 tick 并发时
+  同一任务可被提交两次。改为 CAS 置位
+- **async-command 健康端点**：存储异常时抛出致 `/actuator/health` 返回 500；改为
+  DOWN + 错误明细
+- **schedule 并发恰一测试的替身竞态**（仅测试）：替身锁"先计尝试次数、后占位"，败者在两句
+  之间被抢占时胜者会提前释放，双方都执行——JDK 21 负载下偶发失败。计数改到占位之后
 - **idempotent 代际令牌时序精度 bug**（demo 实证）：引擎用带纳秒的 LocalDateTime 做键
   窗口边界，MySQL DATETIME 秒精度截断后 complete 的 expire_at 等值条件永不命中——
   终态落不下去（行滞留 PROCESSING，后续同键请求等成 CONFLICT）。修法：窗口边界统一
@@ -22,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ——补 MYSQL_DATABASE；demo 升级五组件（新增幂等下单端点与回放演示）
 
 ### Added
+- **消费方端到端验证 `examples/consumer-verify`**（取代原 boot27-verify）：以全新工程的
+  视角接入七组件并断言**行为**而不只是 Bean 装配——无 Redis 依赖的 MySQL 消费方启动、
+  发号递增、锁获取释放、配额拒超额、异步命令"提交 → 认领 → 执行 → 成功"、幂等
+  "首次执行 + 回放"、同 PID 双实例互斥、显式 redis 形态缺依赖时的报错指引。CI 矩阵：
+  Boot 2.7 × JDK 8（真实 JDK 8，此前 CI 从未在 JDK 8 上启动过 Spring 上下文）、
+  Boot 3.2 × JDK 21，各有无 Redis 依赖
+- **依赖字节码门禁**：maven-enforcer `enforceBytecodeVersion`（maxJdkVersion=1.8）在
+  validate 阶段拦截 Java 9+ 字节码的依赖——"JDK 8 可用"由机器把关（已用 mybatis-spring
+  3.x 坏例验证拦截）
+- **lock 故障策略开关 `starsite.lock.fail-open`**（默认 true）：`false` 时争锁异常原样
+  抛出（fail-closed），db / redis 同契约；互斥是正确性前提的场景（记账、扣减）适用
 - **用户手册 docs/user-guide.md**：新项目 3 分钟接入手册——三种接入形态（MySQL/
   Redis/单机）依赖清单、全量配置键参考（七组件）、各组件最小使用示例（可直接 copy）、
   组合拳（quota+idempotent 防超防重 / schedule+async 定时+重试）、排障 FAQ（启动
@@ -39,8 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   poll/admin/register 三路并发下非原子（双读旧值=重复审计假变更）——per-pool 锁
   串行化修复 + 8 线程并发 reload 恰 1 条审计锁定测试。
 - **tuner v0.2（V2 全量）**：① 可变容量队列 ResizableCapacityLinkedBlockingQueue
-  （OpenJDK 两锁算法拷贝，capacity volatile + setCapacity——收缩软水位线不驱逐；
-  并发准入精确性 16 线程恰满测试）② 生效优先级补自适应层（冷却防抖，命中改写审计
+  （capacity volatile + setCapacity——收缩软水位线不驱逐；并发准入精确性 16 线程恰满
+  测试；实现见 Changed 的许可整改条目）② 生效优先级补自适应层（冷却防抖，命中改写审计
   source=ADAPTIVE——审计流如实记录日历/紧急/手动完整历史）③ 三 SPI：
   TunerAdaptiveRule（健康度联动——规则业务定）/ TunerApprovalHook（变更审批门，
   DENY 不应用不审计）/ TunerAlarmHook（活跃度/队列水位越阈告警，冷却防风暴）④
@@ -77,13 +117,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （OceanBase/TBase-MySQL）jdbc 直用、方言差异库实现 `IdempotentSql` Bean 换方言、
   完全异构存储实现 `IdempotentStore` SPI（四原子操作硬契约）注册 Bean 全链路复用。
 - **全组件扩展指南**（docs/extension.md，公司内部落地专用）：三层接入通道
-  （L1 配置换连 / L2 方言 Bean / L3 SPI 实现 + Bean 让位）+ 五组件扩展点清单
+  （L1 配置换连 / L2 方言 Bean / L3 SPI 实现 + Bean 让位）+ 七组件扩展点清单
   （SPI/方言/硬契约逐项）+ 内部落地检查清单 + TBase 方言/内部锁服务/平台机器位三示例。
 - **sequence 扩展口拉齐**：自定义 `WorkerIdAllocator` Bean 此前仅 mysql+mybatis 路径
   让位——拉齐为**所有形态**（standalone/mysql-jdbc/redis）Bean 优先于内置构建
   （公司内部平台/ZK/StatefulSet 序号发机器位即插即用）。
 
 ### Changed
+- **JDK 8 基线**：全部 14 模块以 `--release 8` 编译，运行基线由 JDK 17 降为 JDK 8（从源码
+  构建仍需 JDK 11+——Spotless 插件的类加载要求）。Spring Boot 构建基线改为 2.7.18，
+  starter 经 `spring.factories` 与 imports 双通道注册：Boot 2.7.x 与 3.2.x 均验证可用
+  （3.2.4 实测）
+- **依赖字节码净化**：mybatis-spring 3.0.3（Java 17 字节码）→ 2.1.2；lock 两模块的
+  spring-data-redis 不再硬钉 3.2.4，随 Boot BOM。此前二者在 JDK 21 上编译不报错，
+  只有 JDK 8 消费方运行期才会失败
+- **lock redis 形态的故障策略（行为变更）**：此前存储异常裸抛，现与 db 形态同契约——
+  默认放行（fail-open）。需要"异常即拒绝"的设 `fail-open=false`；相关文档里"切 redis
+  形态可规避放行"的说法已不再成立
+- **ResizableCapacityLinkedBlockingQueue 改为独立实现（许可整改）**：原实现是 OpenJDK
+  LinkedBlockingQueue（GPLv2+CE）的逐行移植，文件头却只有 Apache-2.0 且无 NOTICE。
+  改为"JDK 无界队列（只调用公开 API）+ 准入锁"的独立实现，不含 JDK 源码，全库保持纯
+  Apache-2.0；不再实现 `Serializable`（javadoc 原本即声明不做序列化）
+- **实例标识解析**（idempotent / schedule / tuner）：主机名与 pid 取自 JVM 名并在进程内
+  缓存——此前每次构造引擎都做一次主机名反解，反解慢的机器上每个引擎多卡数秒
+- **README / 文档 / POM 描述与现状对齐**：此前首页仍写 JDK 17+ / Boot 3.2、英文版标注
+  JDK 8 不支持、快速开始的版本为 0.1.0-SNAPSHOT 且缺 tuner
 - **存储实现拆包并归位抽象包下**（SNAPSHOT 阶段 breaking，五组件统一）：`store/`
   （sequence 为 `allocator/`）作为独立抽象包只放契约层（Store SPI + 方言接口 + 值对象），
   实现作为其**子包**（开闭原则：契约对修改关闭，新增存储=新增子包零改动）——
