@@ -46,13 +46,17 @@ class ExactlyOnceRunnerTest {
         final Set<String> held = ConcurrentHashMap.newKeySet();
         final AtomicInteger attempts = new AtomicInteger();
 
-        LockClient client() {
-            return new LockClient() {
-                @Override
-                public boolean tryLock(String lockName) {
-                    attempts.incrementAndGet();
-                    return held.add(lockName);
-                }
+            LockClient client() {
+                return new LockClient() {
+                    @Override
+                    public boolean tryLock(String lockName) {
+                        // 先占位、后计数：计数只能在占位<b>完成之后</b>递增——胜者以 attempts 判定
+                        // "败者已尝试"，若计数先于占位，败者在两句之间被抢占时胜者会提前
+                        // 释放锁，败者随后占位成功，双方都执行（JDK 21 负载下偶发）
+                        boolean acquired = held.add(lockName);
+                        attempts.incrementAndGet();
+                        return acquired;
+                    }
 
                 @Override
                 public void unlock(String lockName) {

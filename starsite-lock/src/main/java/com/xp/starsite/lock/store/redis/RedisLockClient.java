@@ -94,6 +94,9 @@ public class RedisLockClient implements LockClient {
     /** 锁 TTL */
     private final java.time.Duration ttl;
 
+    /** 故障策略：true 存储异常时放行（fail-open，默认）；false 原样抛出（fail-closed） */
+    private final boolean failOpen;
+
     /**
      * 全参构造。
      *
@@ -105,6 +108,7 @@ public class RedisLockClient implements LockClient {
         this.keyPrefix = config.getRedisKeyPrefix();
         this.ownerId = config.getOwnerId();
         this.ttl = java.time.Duration.ofMillis(config.getTtlMs());
+        this.failOpen = config.isFailOpen();
     }
 
     /**
@@ -112,12 +116,14 @@ public class RedisLockClient implements LockClient {
      * 重入粒度为 ownerId——同 ownerId 的任意实例（含跨 Pod 嵌套调用）共享
      * Redis hash 里的同一份层数。
      * <p>
-     * <b>fail-open 与 DB 形态对齐（P1 修复）</b>：存储异常（连接断开/超时等）时
-     * 放行本轮返回 true，上层幂等兜底（OBS-107）——此前 Redis 裸抛连接异常而
-     * DB 返回 true，切换 lock.mode 会让同一处调用方的故障语义漂移。
+     * <b>故障策略与 DB 形态同契约</b>：存储异常（连接断开/超时等）默认放行本轮
+     * （fail-open，上层幂等兜底——OBS-107）；配置 {@code fail-open=false} 时原样抛出
+     * （fail-closed）。此前 Redis 一律抛异常而 DB 放行，切换 lock.mode 会让同一处
+     * 调用方的故障语义漂移。
      *
      * @param lockName 锁名
-     * @return true 获得锁（或重入成功；或存储异常 fail-open 放行）；false 他方持锁中
+     * @return true 获得锁（或重入成功；或存储异常且 fail-open 放行）；false 他方持锁中
+     * @throws RuntimeException 存储异常且 fail-open=false
      */
     @Override
     public boolean tryLock(String lockName) {
@@ -132,7 +138,13 @@ public class RedisLockClient implements LockClient {
             }
             return acquired;
         } catch (RuntimeException e) {
-            // fail-open（与 DB 形态同契约）：锁是可用性增强非正确性闸门——
+            if (!failOpen) {
+                // fail-closed：拿不到确定的"已获锁"结论就不放行
+                log.error("[starsite-lock] Redis 争锁异常（fail-closed 拒绝放行）: key={}, err={}",
+                        key, e.getMessage());
+                throw e;
+            }
+            // fail-open（默认，与 DB 形态同契约）：锁是可用性增强非正确性闸门——
             // 宁可多实例竞争也别全停摆，正确性由业务幂等兜底（OBS-107）
             log.warn("[starsite-lock] Redis 争锁异常（fail-open 继续）: key={}, err={}", key, e.getMessage());
             return true;

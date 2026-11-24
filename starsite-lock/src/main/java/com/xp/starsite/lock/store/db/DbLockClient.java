@@ -30,7 +30,7 @@ import org.slf4j.LoggerFactory;
  * <p>
  * 职责边界（单一职责拆分）：
  * <ul>
- *   <li>本类——互斥语义：CAS 争锁/续期、按计数释放；争锁 SQL 异常 fail-open</li>
+ *   <li>本类——互斥语义：CAS 争锁/续期、按计数释放；争锁 SQL 异常按故障策略处置</li>
  *   <li>{@link LockTableProvisioner}——存储就绪：建表与锁行播种（种子 SQL 每锁名一次）</li>
  *   <li>重入计数——锁行 hold_count 列（存储端权威，同 ownerId 跨实例共享一致）</li>
  *   <li>starter——装配：ownerId 回填、模式选择、建表触发</li>
@@ -66,8 +66,11 @@ public class DbLockClient implements LockClient {
     /** 时钟（TTL 到期判定；测试注入假时钟确定性构造过期场景） */
     private final Clock clock;
 
+    /** 故障策略：true 存储异常时放行（fail-open，默认）；false 原样抛出（fail-closed） */
+    private final boolean failOpen;
+
     /**
-     * 构造（系统时钟）。
+     * 构造（系统时钟，fail-open）。
      *
      * @param mapper      MyBatis Mapper
      * @param provisioner 存储就绪器（须与本客户端同表名）
@@ -78,7 +81,7 @@ public class DbLockClient implements LockClient {
      */
     public DbLockClient(ScheduleLockMapper mapper, LockTableProvisioner provisioner,
                         String tableName, String ownerId, long ttlMs) {
-        this(mapper, provisioner, tableName, ownerId, ttlMs, Clock.systemDefaultZone());
+        this(mapper, provisioner, tableName, ownerId, ttlMs, Clock.systemDefaultZone(), true);
     }
 
     /**
@@ -94,6 +97,24 @@ public class DbLockClient implements LockClient {
      */
     public DbLockClient(ScheduleLockMapper mapper, LockTableProvisioner provisioner,
                         String tableName, String ownerId, long ttlMs, Clock clock) {
+        this(mapper, provisioner, tableName, ownerId, ttlMs, clock, true);
+    }
+
+    /**
+     * 全参构造（显式时钟与故障策略）。
+     *
+     * @param mapper      MyBatis Mapper
+     * @param provisioner 存储就绪器（须与本客户端同表名）
+     * @param tableName   锁表名（仅字母数字下划线）
+     * @param ownerId     持锁者标识
+     * @param ttlMs       锁 TTL 毫秒
+     * @param clock       时钟
+     * @param failOpen    true 存储异常时放行（fail-open）；false 原样抛出（fail-closed）
+     * @throws IllegalArgumentException 表名非法
+     */
+    public DbLockClient(ScheduleLockMapper mapper, LockTableProvisioner provisioner,
+                        String tableName, String ownerId, long ttlMs, Clock clock,
+                        boolean failOpen) {
         if (tableName == null || !SAFE_IDENTIFIER.matcher(tableName).matches()) {
             throw new IllegalArgumentException("tableName 仅允许字母数字下划线: " + tableName);
         }
@@ -103,13 +124,15 @@ public class DbLockClient implements LockClient {
         this.ownerId = ownerId;
         this.ttlMs = ttlMs;
         this.clock = clock;
+        this.failOpen = failOpen;
     }
 
     /**
      * 非阻塞争锁（可重入，分布式安全）：播种（性能提示级缓存）→ 单条 UPDATE 原子抢占
      * （locked_by 为空/已过期/是自己三种命中）；未抢到时校验锁行存活性——
      * 行丢失（外部删行/表重建导致播种记忆陈旧）自动重播种并重试一次，无需重启自愈。
-     * 成功或重入在存储端递增 hold_count；争锁 SQL 异常 fail-open。
+     * 成功或重入在存储端递增 hold_count；争锁 SQL 异常按故障策略处置（默认 fail-open，
+     * 可配 fail-open=false 改为抛出）。
      * <p>
      * 正确性不依赖任何 Pod 本地状态：播种缓存只影响 SQL 条数（持有路径 1 条，
      * 竞争路径 2 条），行丢失经"findHolder 校验 + 重播种 + 重试"收敛——
@@ -119,7 +142,8 @@ public class DbLockClient implements LockClient {
      * 同一份计数——嵌套作用域的内层 unlock 只递减，归零才清持有者。
      *
      * @param lockName 锁名
-     * @return true 获得锁（或重入成功）；false 他方持锁中
+     * @return true 获得锁（或重入成功；或存储异常且 fail-open 放行）；false 他方持锁中
+     * @throws RuntimeException 争锁 SQL 异常且 fail-open=false（fail-closed）
      */
     @Override
     public boolean tryLock(String lockName) {
@@ -132,7 +156,13 @@ public class DbLockClient implements LockClient {
             // 已自愈则重试一次，行健在即他方持有
             return provisioner.healIfRowLost(lockName) && acquireOnce(lockName);
         } catch (RuntimeException e) {
-            // 锁不可用不阻断调用方（fail-open——宁可多实例竞争也别停摆）
+            if (!failOpen) {
+                // fail-closed：互斥是正确性前提的场景，拿不到确定的"已获锁"结论就不放行
+                log.error("[starsite-lock] 争锁异常（fail-closed 拒绝放行）: lock={}, err={}",
+                        lockName, e.getMessage());
+                throw e;
+            }
+            // fail-open（默认）：锁不可用不阻断调用方——宁可多实例竞争也别停摆
             log.warn("[starsite-lock] 争锁异常（fail-open 继续）: lock={}, err={}", lockName, e.getMessage());
             return true;
         }

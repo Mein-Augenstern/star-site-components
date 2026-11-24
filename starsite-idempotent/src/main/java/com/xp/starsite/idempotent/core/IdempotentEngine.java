@@ -23,7 +23,6 @@ import com.xp.starsite.idempotent.clock.TimeSource;
 import com.xp.starsite.idempotent.store.ClaimOutcome;
 import com.xp.starsite.idempotent.store.IdempotentStore;
 import java.lang.management.ManagementFactory;
-import java.net.InetAddress;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Optional;
@@ -285,16 +284,29 @@ public class IdempotentEngine implements IdempotentClient {
         return key.length() <= 16 ? key : key.substring(0, 16) + "…";
     }
 
-    /** hostname:pid（hostname 取不到退 localhost——标识仅用于观测留痕，与 schedule 同形） */
-    private static String resolveHost() {
-        String hostname;
-        try {
-            hostname = InetAddress.getLocalHost().getHostName();
-        } catch (Exception e) {
-            hostname = "localhost";
+    /** 本实例标识缓存（JVM 内只解析一次——主机名解析在反解慢的机器上可达数秒） */
+    private static volatile String hostCache;
+
+    /**
+     * 本实例标识 hostname:pid（标识仅用于观测留痕，与 schedule 同形）：主机名与 pid 都取自
+     * JVM 名（{@code pid@主机名}）——JVM 自身只解析一次，这里不再做主机名反解
+     * （原实现每次构造引擎都调用 InetAddress.getLocalHost().getHostName()，反解慢的
+     * 机器上每个引擎实例多卡数秒）。
+     *
+     * @return hostname:pid（主机名取不到退 localhost）
+     */
+    static String resolveHost() {
+        String cached = hostCache;
+        if (cached != null) {
+            return cached;
         }
-        String pid = ManagementFactory.getRuntimeMXBean().getName();
-        int at = pid.indexOf('@');
-        return hostname + ":" + (at > 0 ? pid.substring(0, at) : pid);
+        String vmName = ManagementFactory.getRuntimeMXBean().getName();
+        int at = vmName.indexOf('@');
+        String pid = at > 0 ? vmName.substring(0, at) : vmName;
+        String hostname = at > 0 && !vmName.substring(at + 1).trim().isEmpty()
+                ? vmName.substring(at + 1) : "localhost";
+        String host = hostname + ":" + pid;
+        hostCache = host;
+        return host;
     }
 }

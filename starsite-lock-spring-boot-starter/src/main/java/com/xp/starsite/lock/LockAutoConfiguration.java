@@ -73,8 +73,10 @@ public class LockAutoConfiguration {
                                  ObjectProvider<StarsiteIdGenerator> idGenProvider,
                                  Environment env) {
         if (props.getOwnerId() == null || props.getOwnerId().trim().isEmpty()) {
-            String appName = env.getProperty("spring.application.name", "unknown");
-            props.setOwnerId(appName + "@" + Long.parseLong(java.lang.management.ManagementFactory.getRuntimeMXBean().getName().split("@")[0]));
+            // 缺省标识逐进程唯一（应用名@主机名:pid#随机串）——不能用"应用名@pid"：
+            // 容器内各副本 PID 相同会撞标识，互相重入、互斥失效
+            props.setOwnerId(com.xp.starsite.lock.model.LockOwnerIds.generate(
+                    env.getProperty("spring.application.name")));
         }
         // mode=redis 时本 Bean 不装配（ConditionalOnProperty 不命中）——由嵌套 RedisModeConfig 接管。
         // 主配置类不引用 Redis 类型，无 Redis classpath 时 Spring 不解析 Redis 签名（压测实战修复 P1）。
@@ -111,7 +113,8 @@ public class LockAutoConfiguration {
         log.info("[starsite-lock] 存储形态：mysql（table={}，owner={}）",
                 props.getTableName(), props.getOwnerId());
         return new DbLockClient(mapper, provisioner, props.getTableName(),
-                props.getOwnerId(), props.getTtlMs());
+                props.getOwnerId(), props.getTtlMs(), java.time.Clock.systemDefaultZone(),
+                props.isFailOpen());
     }
 
     /**
@@ -147,12 +150,37 @@ public class LockAutoConfiguration {
                                           StringRedisTemplate redisTemplate,
                                           Environment env) {
             if (props.getOwnerId() == null || props.getOwnerId().trim().isEmpty()) {
-                String appName = env.getProperty("spring.application.name", "unknown");
-                props.setOwnerId(appName + "@" + Long.parseLong(java.lang.management.ManagementFactory.getRuntimeMXBean().getName().split("@")[0]));
+                props.setOwnerId(com.xp.starsite.lock.model.LockOwnerIds.generate(
+                        env.getProperty("spring.application.name")));
             }
             log.info("[starsite-lock] 存储形态：redis（prefix={}，owner={}）",
                     props.getRedisKeyPrefix(), props.getOwnerId());
             return new com.xp.starsite.lock.store.redis.RedisLockClient(redisTemplate, props);
+        }
+    }
+
+    /**
+     * redis 模式缺依赖快速失败：{@code mode=redis} 但 classpath 无 spring-data-redis 时，
+     * {@link RedisModeConfig} 因 @ConditionalOnClass 不装配——没有本类，消费方只会看到
+     * "缺少 LockClient Bean" 的间接报错。本类以字符串类名判定，不引用 Redis 类型。
+     */
+    @org.springframework.context.annotation.Configuration
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
+            prefix = "starsite.lock", name = "mode", havingValue = "redis")
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass(
+            "org.springframework.data.redis.core.StringRedisTemplate")
+    static class RedisModeMissingDependencyConfig {
+
+        /**
+         * 抛出带引导的异常（Bean 方法返回类型仅为触发装配，永不返回）。
+         *
+         * @return 永不返回
+         * @throws IllegalStateException 始终抛出
+         */
+        @org.springframework.context.annotation.Bean
+        public LockClient redisModeMissingDependency() {
+            throw new IllegalStateException("starsite.lock.mode=redis 需要 spring-data-redis——"
+                    + "请引入 spring-boot-starter-data-redis，或改 mode=mysql");
         }
     }
 

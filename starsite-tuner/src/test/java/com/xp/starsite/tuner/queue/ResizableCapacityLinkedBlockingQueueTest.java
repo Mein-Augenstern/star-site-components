@@ -26,8 +26,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 /**
- * 可变容量队列测试（正确性关键件——两锁算法改造）：容量准入精确性（并发下不超容）/
- * 收缩软水位线（已入队不丢，新 offer 拒绝）/ 扩容唤醒 / TPE 集成（拒绝语义）/ 基础契约。
+ * 可变容量队列测试（正确性关键件——独立实现：无界容器 + 准入锁）：容量准入精确性
+ * （并发下不超容）/ 收缩软水位线（已入队不丢，新 offer 拒绝）/ 扩容唤醒 / 阻塞 put 被
+ * 每个移除路径唤醒 / 限时 offer / 缩放压力下恰好送达一次 / TPE 集成（拒绝语义）/ 基础契约。
  *
  * @author muyi
  * @date 2026/11/14
@@ -184,5 +185,216 @@ class ResizableCapacityLinkedBlockingQueueTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(action::run)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("容量必须为正");
+    }
+
+    /** 满队列上的 put 挂起；取走一个后被唤醒放行 */
+    @Test
+    void blockedPutWokenByTake() throws Exception {
+        ResizableCapacityLinkedBlockingQueue<Integer> queue = new ResizableCapacityLinkedBlockingQueue<Integer>(1);
+        queue.put(1);
+        java.util.concurrent.atomic.AtomicInteger putDone = new java.util.concurrent.atomic.AtomicInteger(-1);
+        Thread producer = blockedPutThread(queue, 2, putDone);
+        producer.start();
+        Thread.sleep(150);
+        assertThat(putDone.get()).isEqualTo(-1); // 满：put 仍挂起
+        assertThat(queue.take()).isEqualTo(1);
+        producer.join(5_000);
+        assertThat(putDone.get()).isEqualTo(2);
+        assertThat(queue.take()).isEqualTo(2);
+    }
+
+    /** 满队列上的 put 挂起；扩容后被唤醒放行（无需任何取走） */
+    @Test
+    void blockedPutWokenByGrowth() throws Exception {
+        ResizableCapacityLinkedBlockingQueue<Integer> queue = new ResizableCapacityLinkedBlockingQueue<Integer>(1);
+        queue.put(1);
+        java.util.concurrent.atomic.AtomicInteger putDone = new java.util.concurrent.atomic.AtomicInteger(-1);
+        Thread producer = blockedPutThread(queue, 2, putDone);
+        producer.start();
+        Thread.sleep(150);
+        assertThat(putDone.get()).isEqualTo(-1);
+        queue.setCapacity(2);
+        producer.join(5_000);
+        assertThat(putDone.get()).isEqualTo(2);
+        assertThat(queue.size()).isEqualTo(2);
+    }
+
+    /**
+     * 每个移除路径都不能漏唤醒：满队列上的阻塞 put 必须被 take/poll/限时 poll/
+     * drainTo/remove/clear/迭代器 remove 逐一路径解除。
+     */
+    @Test
+    void blockedPutWokenByEveryRemovalPath() throws Exception {
+        java.util.List<java.util.function.Consumer<ResizableCapacityLinkedBlockingQueue<Integer>>> paths =
+                java.util.Arrays.asList(
+                        q -> {
+                            try {
+                                q.take();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        },
+                        q -> q.poll(),
+                        q -> {
+                            try {
+                                q.poll(1, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        },
+                        q -> q.drainTo(new ArrayList<Integer>(), 1),
+                        q -> q.remove(1),
+                        q -> {
+                            java.util.Iterator<Integer> it = q.iterator();
+                            it.next();
+                            it.remove();
+                        },
+                        q -> q.clear());
+        for (java.util.function.Consumer<ResizableCapacityLinkedBlockingQueue<Integer>> path : paths) {
+            assertBlockedPutReleased(path);
+        }
+    }
+
+    /** 限时 offer：满时超时返回 false；等待期间扩容则成功 */
+    @Test
+    void timedOfferTimesOutWhenFullAndSucceedsAfterGrowth() throws Exception {
+        ResizableCapacityLinkedBlockingQueue<Integer> queue = new ResizableCapacityLinkedBlockingQueue<Integer>(1);
+        assertThat(queue.offer(1, 1, TimeUnit.SECONDS)).isTrue();
+        long t0 = System.nanoTime();
+        assertThat(queue.offer(2, 150, TimeUnit.MILLISECONDS)).isFalse();
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)).isGreaterThanOrEqualTo(120L);
+
+        java.util.concurrent.atomic.AtomicReference<Boolean> result =
+                new java.util.concurrent.atomic.AtomicReference<Boolean>();
+        Thread producer = new Thread(() -> {
+            try {
+                result.set(queue.offer(3, 5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        producer.setDaemon(true);
+        producer.start();
+        Thread.sleep(150);
+        assertThat(result.get()).isNull(); // 仍在等容量
+        queue.setCapacity(4);
+        producer.join(5_000);
+        assertThat(result.get()).isTrue();
+        assertThat(queue.size()).isEqualTo(2);
+    }
+
+    /**
+     * 多生产者/多消费者 + 运行中反复缩放容量：元素恰好送达一次、无死锁、
+     * 在队元素数始终不超过期间出现过的最大容量。
+     */
+    @Test
+    void stressWithResizesDeliversExactlyOnce() throws Exception {
+        final int producersCount = 4;
+        final int perProducer = 2000;
+        final int consumersCount = 4;
+        final int total = producersCount * perProducer;
+        final int maxCapacity = 200;
+        ResizableCapacityLinkedBlockingQueue<Integer> queue =
+                new ResizableCapacityLinkedBlockingQueue<Integer>(50);
+        java.util.Set<Integer> received = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.concurrent.atomic.AtomicInteger receivedCount = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger maxObserved = new java.util.concurrent.atomic.AtomicInteger();
+        CountDownLatch producersDone = new CountDownLatch(producersCount);
+        CountDownLatch everyoneDone = new CountDownLatch(producersCount + consumersCount + 1);
+        for (int p = 0; p < producersCount; p++) {
+            final int base = p * perProducer;
+            new Thread(() -> {
+                try {
+                    for (int i = 0; i < perProducer; i++) {
+                        queue.put(base + i);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    producersDone.countDown();
+                    everyoneDone.countDown();
+                }
+            }, "q-stress-producer-" + p).start();
+        }
+        for (int c = 0; c < consumersCount; c++) {
+            new Thread(() -> {
+                try {
+                    while (receivedCount.get() < total) {
+                        Integer x = queue.poll(200, TimeUnit.MILLISECONDS);
+                        if (x != null) {
+                            received.add(x);
+                            receivedCount.incrementAndGet();
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    everyoneDone.countDown();
+                }
+            }, "q-stress-consumer-" + c).start();
+        }
+        new Thread(() -> {
+            java.util.Random rnd = new java.util.Random(20261124L);
+            try {
+                while (producersDone.getCount() > 0) {
+                    queue.setCapacity(1 + rnd.nextInt(maxCapacity));
+                    maxObserved.accumulateAndGet(queue.size(), Math::max);
+                    Thread.sleep(1);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                everyoneDone.countDown();
+            }
+        }, "q-stress-resizer").start();
+        assertThat(everyoneDone.await(60, TimeUnit.SECONDS))
+                .as("全部线程应在限时内结束（无死锁/无丢唤醒）").isTrue();
+        assertThat(receivedCount.get()).isEqualTo(total);
+        assertThat(received).as("恰好送达一次").hasSize(total);
+        assertThat(queue).isEmpty();
+        assertThat(maxObserved.get()).isLessThanOrEqualTo(maxCapacity);
+    }
+
+    /**
+     * 构造"挂起的 put"线程（put 返回后把元素值写入 done 标记）。
+     *
+     * @param queue 队列
+     * @param value 待放入的元素
+     * @param done  完成标记（初值 -1）
+     * @return 守护线程（未启动）
+     */
+    private static Thread blockedPutThread(ResizableCapacityLinkedBlockingQueue<Integer> queue, int value,
+                                           java.util.concurrent.atomic.AtomicInteger done) {
+        Thread producer = new Thread(() -> {
+            try {
+                queue.put(value);
+                done.set(value);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "q-blocked-put");
+        producer.setDaemon(true);
+        return producer;
+    }
+
+    /**
+     * 满队列（容量 2，已放 2 个）上挂起一个 put；执行解除动作后断言该 put 完成。
+     *
+     * @param unblock 解除动作
+     */
+    private static void assertBlockedPutReleased(
+            java.util.function.Consumer<ResizableCapacityLinkedBlockingQueue<Integer>> unblock)
+            throws Exception {
+        ResizableCapacityLinkedBlockingQueue<Integer> queue = new ResizableCapacityLinkedBlockingQueue<Integer>(2);
+        queue.put(1);
+        queue.put(2);
+        java.util.concurrent.atomic.AtomicInteger putDone = new java.util.concurrent.atomic.AtomicInteger(-1);
+        Thread producer = blockedPutThread(queue, 3, putDone);
+        producer.start();
+        Thread.sleep(100);
+        assertThat(putDone.get()).isEqualTo(-1); // 满：put 已挂起
+        unblock.accept(queue);
+        producer.join(5_000);
+        assertThat(putDone.get()).as("解除动作后阻塞的 put 应完成").isEqualTo(3);
     }
 }

@@ -34,12 +34,23 @@ public class LockCoreConfig {
     private String tableName = "starsite_lock";
 
     /**
-     * 持锁者标识（空串 = starter 回填 spring.application.name@pid）。
+     * 持锁者标识（空串 = starter 回填 应用名@主机名:pid#随机串，逐进程唯一）。
      * 重入计数以 ownerId 为准——同标识的多次 tryLock 计为重入（hold_count 递增），
-     * 故跨实例重入的前提是显式配相同 ownerId（默认 应用名@pid 每实例不同=不重入，
+     * 故跨实例重入的前提是显式配相同 ownerId（缺省值每实例不同=不重入，
      * 这正是分布式互斥的预期语义）。
+     * <p>注意：缺省值刻意不使用"应用名@pid"——容器内各副本 PID 相同会撞标识，
+     * 互斥整体失效（见 {@link LockOwnerIds}）。
      */
     private String ownerId = "";
+
+    /**
+     * 存储异常时的故障策略（默认 true = fail-open）。
+     * true：争锁 SQL 异常时放行本轮（宁可多实例竞争也不停摆，上层幂等兜底）；
+     * false：fail-closed——异常原样抛出，调用方按"拿不到锁"处理。互斥是正确性
+     * 前提的场景（如记账、扣减）建议 false；须自行处理抛出的 RuntimeException。
+     * db 与 redis 形态同契约。unlock 的异常两种策略下都只告警不抛（锁等 TTL 自然过期）。
+     */
+    private boolean failOpen = true;
 
     /**
      * 持锁 TTL 毫秒（默认 30 秒；超时即让位——持锁者崩溃后其他实例最长等一个 TTL）。
@@ -62,11 +73,17 @@ public class LockCoreConfig {
     /** 设置锁表名。@param tableName 锁表名 */
     public void setTableName(String tableName) { this.tableName = tableName; }
 
-    /** 读取持锁者标识。@return ownerId（空串时 starter 回填 应用名@pid） */
+    /** 读取持锁者标识。@return ownerId（空串时 starter 回填 应用名@主机名:pid#随机串） */
     public String getOwnerId() { return ownerId; }
 
     /** 设置持锁者标识。@param ownerId 持锁者标识 */
     public void setOwnerId(String ownerId) { this.ownerId = ownerId; }
+
+    /** 读取故障策略。@return true 表示存储异常时放行（fail-open，默认） */
+    public boolean isFailOpen() { return failOpen; }
+
+    /** 设置故障策略。@param failOpen true 放行（默认）；false 抛出异常（fail-closed） */
+    public void setFailOpen(boolean failOpen) { this.failOpen = failOpen; }
 
     /** 读取锁 TTL。@return TTL 毫秒 */
     public long getTtlMs() { return ttlMs; }

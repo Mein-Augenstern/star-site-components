@@ -41,7 +41,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
  * 自动装配（memory/jdbc 路径；MyBatis 路径见 {@link IdempotentMyBatisAutoConfiguration}，
- * 其在 imports 中先于本类——已装配 IdempotentStore 时本类的存储 Bean 让位）。
+ * 其在 imports 中先于本类——已装配 IdempotentStore 时本类的存储 Bean 让位；
+ * redis 路径见嵌套 {@link RedisStoreConfig}——Redis 类型只出现在嵌套类）。
  *
  * <p>装配序（全部 @ConditionalOnMissingBean 让位）：SQL 方言 → 存储 → 引擎
  * （IdempotentClient 即引擎本体）→ 注解代理 BPP → retention 看护 → 健康端点。
@@ -69,36 +70,43 @@ public class IdempotentAutoConfiguration {
     }
 
     /**
-     * 装配幂等存储：store=redis 走 Redis（Lua 原生四操作 + TTL 键记忆窗口）；
-     * store=memory 直接内存；store=jdbc 有 DataSource 走 JDBC；store=auto 探测
-     * （MyBatis 显式配置见 MyBatis 装配，有 DataSource 走 JDBC，否则内存降级）。
+     * 装配幂等存储：store=redis 经 {@link RedisStoreProvider} 走 Redis（Lua 原生四操作
+     * + TTL 键记忆窗口）；store=memory 直接内存；store=jdbc 有 DataSource 走 JDBC；
+     * store=auto 探测（MyBatis 显式配置见 MyBatis 装配，有 DataSource 走 JDBC，
+     * 否则内存降级）。
      * <p>显式 store=redis 但容器无 StringRedisTemplate → 启动期快速失败并给引导
      * （不静默降级 memory——显式配置错了就该报错，lock 的 fail-fast 同款处置）。
+     * <p><b>方法签名不引用 Redis 类型</b>：Spring 解析 @Bean 方法签名时会解析参数与
+     * 泛型实参的真实类型，可选依赖不在 classpath 即抛 TypeNotPresentException——
+     * 哪怕 store 根本不是 redis。此前签名写作 ObjectProvider&lt;StringRedisTemplate&gt;，
+     * 不引 Redis 依赖的 MySQL 消费方启动即崩（BUG-001 同型问题，本组件漏改）。
      *
      * @param props        配置
      * @param jdbcTemplate JdbcTemplate（消费方 DataSource 的包装，可缺）
-     * @param redisTemplate Redis 字符串模板（redis 形态用，可缺——泛型擦除不触发类加载）
+     * @param redisStore   redis 形态存储工厂（自有类型；仅 classpath 有 spring-data-redis
+     *                     且 store=redis 时存在，可缺）
      * @param idGenerator  id 发号器（sequence 组件；memory/jdbc 形态用，可缺）
      * @param sql          SQL 方言
      * @return 幂等存储实例
+     * @throws IllegalStateException store=redis 但 classpath 无 spring-data-redis
      */
     @Bean
     @ConditionalOnMissingBean(IdempotentStore.class)
     public IdempotentStore idempotentStore(IdempotentProperties props,
                                            ObjectProvider<JdbcTemplate> jdbcTemplate,
-                                           ObjectProvider<StringRedisTemplate> redisTemplate,
+                                           ObjectProvider<RedisStoreProvider> redisStore,
                                            ObjectProvider<StarsiteIdGenerator> idGenerator,
                                            IdempotentSql sql) {
         if (props.getStore() == IdempotentProperties.Store.REDIS) {
-            StringRedisTemplate redis = redisTemplate.getIfAvailable();
-            if (redis == null) {
+            RedisStoreProvider provider = redisStore.getIfAvailable();
+            if (provider == null) {
                 throw new IllegalStateException("starsite.idempotent.store=redis 需要 "
                         + "StringRedisTemplate Bean——引 spring-boot-starter-data-redis"
                         + "（与 lock redis 形态同依赖）；或改 store=auto/jdbc/mybatis");
             }
             log.info("[starsite-idempotent] 存储形态：redis（前缀 {}，TTL 即键记忆窗口）",
                     props.getRedisKeyPrefix());
-            return new RedisIdempotentStore(redis, props.getRedisKeyPrefix());
+            return provider.create(props);
         }
         JdbcTemplate jdbc = jdbcTemplate.getIfAvailable();
         boolean wantJdbc = props.getStore() == IdempotentProperties.Store.JDBC
@@ -185,5 +193,44 @@ public class IdempotentAutoConfiguration {
                 + "（生产请引 starsite-sequence-spring-boot-starter）");
         AtomicLong fallback = new AtomicLong(System.currentTimeMillis() * 1000L);
         return fallback::getAndIncrement;
+    }
+
+    /**
+     * redis 形态存储工厂（自有类型）：主配置类经它取用 Redis 存储——方法签名因此
+     * 不引用可选依赖的类型，无 Redis 依赖的消费方零感知。
+     */
+    interface RedisStoreProvider {
+
+        /**
+         * 创建 redis 形态存储。
+         *
+         * @param props 配置
+         * @return redis 形态存储
+         */
+        IdempotentStore create(IdempotentProperties props);
+    }
+
+    /**
+     * redis 形态装配（嵌套配置类）：仅 classpath 存在 spring-data-redis 且
+     * {@code store=redis} 时加载。Redis 类型只出现在本嵌套类——主配置类的方法签名
+     * 不引用可选依赖的类型（Spring Boot 官方 starter 同款模式）。
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(StringRedisTemplate.class)
+    @ConditionalOnProperty(prefix = "starsite.idempotent", name = "store", havingValue = "redis")
+    static class RedisStoreConfig {
+
+        /**
+         * 装配 redis 形态存储工厂（classpath 有 Redis 但容器缺 StringRedisTemplate Bean
+         * 时在此快速失败）。
+         *
+         * @param redisTemplate Redis 字符串模板
+         * @return 存储工厂
+         */
+        @Bean
+        @ConditionalOnMissingBean(RedisStoreProvider.class)
+        RedisStoreProvider idempotentRedisStoreProvider(StringRedisTemplate redisTemplate) {
+            return props -> new RedisIdempotentStore(redisTemplate, props.getRedisKeyPrefix());
+        }
     }
 }

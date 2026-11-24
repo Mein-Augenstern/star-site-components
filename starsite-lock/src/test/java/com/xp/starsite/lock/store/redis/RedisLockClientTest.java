@@ -17,6 +17,7 @@ package com.xp.starsite.lock.store.redis;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
@@ -153,5 +154,38 @@ class RedisLockClientTest {
         assertThat(client.tryLock("job"))
                 .as("存储异常 fail-open 返回 true（上层幂等兜底），不裸抛")
                 .isTrue();
+    }
+
+    /**
+     * 故障策略 fail-closed：存储异常原样抛出——与 DB 形态同契约
+     * （互斥是正确性前提的场景，拿不到确定的"已获锁"结论就不放行）。
+     */
+    @Test
+    void 争锁存储异常_failClosed抛出() {
+        LockCoreConfig strict = new LockCoreConfig();
+        strict.setOwnerId("inst-a");
+        strict.setTtlMs(30_000);
+        strict.setRedisKeyPrefix("starsite:lock:");
+        strict.setFailOpen(false);
+        RedisLockClient strictClient = new RedisLockClient(redis, strict);
+        when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any()))
+                .thenThrow(new org.springframework.data.redis.RedisConnectionFailureException(
+                        "Connection refused"));
+
+        assertThatThrownBy(() -> strictClient.tryLock("job"))
+                .isInstanceOf(org.springframework.data.redis.RedisConnectionFailureException.class);
+    }
+
+    /** unlock 的异常在 fail-closed 下同样只告警不抛（锁等 TTL 自然过期，finally 里不掩盖业务异常） */
+    @Test
+    void failClosed下_unlock异常仍不抛() {
+        LockCoreConfig strict = new LockCoreConfig();
+        strict.setOwnerId("inst-a");
+        strict.setFailOpen(false);
+        RedisLockClient strictClient = new RedisLockClient(redis, strict);
+        when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any()))
+                .thenThrow(new IllegalStateException("redis down"));
+
+        assertThatCode(() -> strictClient.unlock("job")).doesNotThrowAnyException();
     }
 }

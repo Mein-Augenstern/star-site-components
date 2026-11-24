@@ -411,6 +411,26 @@ class DbLockClientTest {
     }
 
     /**
+     * 故障策略 fail-closed：争锁 SQL 异常原样抛出（互斥是正确性前提的场景，
+     * 拿不到确定的"已获锁"结论就不放行）。
+     */
+    @Test
+    void 存储故障_failClosed抛出() {
+        ScheduleLockMapper boom = (ScheduleLockMapper) java.lang.reflect.Proxy.newProxyInstance(
+                ScheduleLockMapper.class.getClassLoader(),
+                new Class<?>[]{ScheduleLockMapper.class},
+                (proxy, method, args) -> { throw new IllegalStateException("db down"); });
+        LockTableProvisioner boomProvisioner =
+                new LockTableProvisioner(
+                        boom, "starsite_lock", TEST_ID_SEQ::incrementAndGet);
+        DbLockClient lock = new DbLockClient(boom, boomProvisioner, "starsite_lock",
+                "x", 30_000, Clock.systemDefaultZone(), false);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> lock.tryLock("any-lock"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("db down");
+    }
+
+    /**
      * 可推进假时钟：TTL 到期判定的确定性构造（免真实等待）。
      */
     static final class MutableClock extends Clock {
