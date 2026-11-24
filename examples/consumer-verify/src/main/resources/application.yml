@@ -1,0 +1,32 @@
+spring:
+  application:
+    name: consumer-verify
+  datasource:
+    url: jdbc:h2:mem:consumer-verify;DB_CLOSE_DELAY=-1;MODE=MySQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+mybatis:
+  mapper-locations: classpath:com/xp/starsite/**/mybatis/*.xml
+
+# 与用户手册"有 MySQL 的典型项目"同形（库换成 H2 内存库，便于零依赖复现）。
+# 不引 Redis 依赖——这正是多数消费方的真实形态，也是本工程默认验证的路径。
+starsite:
+  sequence:
+    mode: mysql            # 走 H2 MySQL 模式（sys_sequence 建表无 KEY COMMENT）
+    service-name: consumer-verify
+  async-command:
+    mode: mysql
+    init-ddl: false        # MySQL DDL 含 COLLATE/COMMENT 等 H2 不识别的语法——表由 schema.sql 建
+    poll-interval-ms: 200
+  lock:
+    mode: mysql
+  schedule:
+    store: memory          # schedule_run_log DDL 含 KEY COMMENT——H2 不支持
+  idempotent:
+    store: memory
+  quota:
+    store: memory
+  tuner:
+    store: memory

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  # JDK 21 + Boot 2.7 BOM 编译 + 全量测试 + 真库 IT
+  # 组件本体：JDK 21 + Boot 2.7 BOM 编译 + 全量测试 + 真库 IT
   build:
     # 钉 24.04：ubuntu-latest(26.04) 新镜像不再预装 Docker 守护进程，真库 IT 需要 docker
     runs-on: ubuntu-24.04
@@ -17,14 +17,15 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      # spotless 规范检查（许可头/未用导入/空白）+ 全量单测；ubuntu 自带 docker，真库 IT 一并跑；
+      # validate 阶段：enforceBytecodeVersion（依赖 class 版本不得超过 Java 8——JDK 8 承诺的机器把关）
+      #             + spotless 规范检查（许可头/未用导入/空白）；随后全量单测，ubuntu 自带 docker，真库 IT 一并跑；
       # -Pbench 一并编译压测模块（Java 17 栈，防漂移——曾因脱离 CI 漂移过一次）
-      - name: Build, check style, unit & integration tests
+      - name: Build, bytecode floor, style, unit & integration tests
         run: mvn -B verify -Pit -Pbench
 
-  # JDK 8 字节码验证：JDK 21 编译（release 8）→ JDK 8 javac 编译消费方 + JDK 8 java 运行
-  # （Spotless 插件自身是 Java 11+ 字节码，无法在 JDK 8 Maven 上运行——构建工具限制非组件问题）
-  jdk8:
+  # 把组件构件装进本地仓库并打包，供"消费方验证"矩阵使用（消费方工程只依赖已安装的构件——
+  # 与真实接入方完全同形，不进 reactor）
+  install:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -33,62 +34,53 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Compile to release 8 bytecode
-        run: mvn -B clean install -Dmaven.test.skip=true
+      - name: Install components into local repository
+        run: mvn -B install -Dmaven.test.skip=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starsite-artifacts
+          path: ~/.m2/repository/com/xp/starsite
+          if-no-files-found: error
+          retention-days: 1
+
+  # 消费方验证矩阵：examples/consumer-verify 以"全新项目"视角接入七组件并断言行为——
+  #  · 真实 JDK 8 上启动 Spring 上下文（此前 CI 从未在 JDK 8 上启动过上下文，只跑过一个几十行的 main）
+  #  · Boot 2.7 与 3.2 双版本
+  #  · classpath 有无 spring-data-redis（"有 MySQL"主路径 + Redis 形态装配）
+  consumer:
+    needs: install
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Boot 2.7 · JDK 8 · 无 Redis 依赖"
+            java: '8'
+            maven-args: ""
+          - name: "Boot 2.7 · JDK 8 · 有 Redis 依赖"
+            java: '8'
+            maven-args: "-Pwith-redis -Dconsumer.withRedis=true"
+          - name: "Boot 3.2 · JDK 21 · 无 Redis 依赖"
+            java: '21'
+            maven-args: "-Pboot3"
+          - name: "Boot 3.2 · JDK 21 · 有 Redis 依赖"
+            java: '21'
+            maven-args: "-Pboot3,with-redis -Dconsumer.withRedis=true"
+    name: consumer · ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: starsite-artifacts
+          path: starsite-artifacts
+      - name: Place components into local Maven repository
+        run: |
+          mkdir -p ~/.m2/repository/com/xp
+          mv starsite-artifacts ~/.m2/repository/com/xp/starsite
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '8'
-      - name: JDK 8 consumer smoke test
-        run: |
-          cat > /tmp/VerifyJdk8.java << 'JAVA'
-          import com.xp.starsite.sequence.facade.StarsiteIdGenerator;
-          import com.xp.starsite.sequence.generator.SnowflakeIdGenerator;
-          import java.util.concurrent.atomic.AtomicLong;
-
-          public class VerifyJdk8 {
-              public static void main(String[] args) throws Exception {
-                  SnowflakeIdGenerator gen = new SnowflakeIdGenerator(1, 1767225600000L, 10, 12,
-                          2000, SnowflakeIdGenerator.BackwardPolicy.CLAMP);
-                  StarsiteIdGenerator idGen = new StarsiteIdGenerator(gen, 1, "jdk8-ci");
-                  long id = idGen.next();
-                  if (id <= 0) { System.err.println("FAIL: sequence"); System.exit(1); }
-
-                  com.xp.starsite.idempotent.store.memory.MemoryIdempotentStore store =
-                          new com.xp.starsite.idempotent.store.memory.MemoryIdempotentStore(
-                                  new AtomicLong()::incrementAndGet);
-                  com.xp.starsite.idempotent.core.IdempotentEngine engine =
-                          new com.xp.starsite.idempotent.core.IdempotentEngine(
-                                  store, java.time.LocalDateTime::now,
-                                  java.time.Duration.ofHours(24), java.time.Duration.ofMillis(5000),
-                                  100, java.time.Duration.ofSeconds(120));
-                  com.xp.starsite.idempotent.api.IdempotentResult r1 =
-                          engine.guard("", "ci", new com.xp.starsite.idempotent.api.IdempotentAction() {
-                              public String run() { return "ok"; }
-                          });
-                  if (!r1.isExecuted()) { System.err.println("FAIL: idempotent"); System.exit(1); }
-
-                  com.xp.starsite.quota.store.memory.MemoryQuotaStore qs =
-                          new com.xp.starsite.quota.store.memory.MemoryQuotaStore();
-                  com.xp.starsite.quota.core.QuotaEngine qe = new com.xp.starsite.quota.core.QuotaEngine(qs);
-                  qe.init("ci", 100);
-                  qe.occupy("ci", 50);
-                  try { qe.occupy("ci", 60); System.err.println("FAIL: quota"); System.exit(1); }
-                  catch (com.xp.starsite.quota.api.QuotaExceededException ok) {}
-
-                  System.out.println("=== JDK 8 SMOKE PASSED ===");
-              }
-          }
-          JAVA
-
-          # 构建 classpath（只取 0.2.3）
-          M2=~/.m2/repository
-          CP=$(find $M2/com/xp/starsite -path "*/0.2.3/*.jar" ! -name "*sources*" ! -name "*javadoc*" | sort | tr '\n' ':')
-          CP="$CP$(find $M2/org/slf4j/slf4j-api -name "*.jar" | head -1)"
-          CP="$CP:$(find $M2/org/slf4j/slf4j-simple -name "*.jar" 2>/dev/null | head -1)"
-
-          # JDK 8 编译 + 运行
-          javac -version
-          javac -source 8 -target 8 -nowarn -cp "$CP" -d /tmp /tmp/VerifyJdk8.java
-          java -version 2>&1 | head -1
-          java -cp "/tmp:$CP" VerifyJdk8
+          java-version: ${{ matrix.java }}
+      # 构件版本与 examples/consumer-verify/pom.xml 的 starsite.version 不一致时依赖解析失败——即示例版本漂移告警
+      - name: Consumer verification (${{ matrix.name }})
+        run: mvn -B -f examples/consumer-verify/pom.xml ${{ matrix.maven-args }} test

@@ -7,7 +7,7 @@
   <parent>
     <groupId>com.xp.starsite</groupId>
     <artifactId>star-site-components</artifactId>
-    <version>0.2.3</version>
+    <version>0.3.0</version>
   </parent>
 
   <artifactId>starsite-bench</artifactId>
@@ -104,6 +104,27 @@
 
   <build>
     <plugins>
+      <!-- 字节码门禁上限放到 17（其余模块为 8）：bench 是只在本机/CI 运行的压测工具，不对外发布，
+           刻意运行在 Java 17 栈上（Spring 6 + mybatis-spring 3.x） -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>enforce-dependency-bytecode</id>
+            <goals>
+              <goal>enforce</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <enforceBytecodeVersion>
+                  <maxJdkVersion>17</maxJdkVersion>
+                </enforceBytecodeVersion>
+              </rules>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>

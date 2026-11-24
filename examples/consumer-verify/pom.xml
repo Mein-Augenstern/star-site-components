@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <!--
+    消费方端到端验证：以"全新项目"的视角接入七组件——与组件 reactor 完全隔离
+    （只依赖已安装到本地仓库的构件），断言的是行为而不只是 Bean 装配。
+
+    默认形态 = 用户手册"有 MySQL"路径：Boot 2.7.18 + Java 8 字节码 + 不引 Redis 依赖。
+    Profile：
+      with-redis  追加 spring-data-redis（验证 Redis 形态装配；配合 -Dconsumer.withRedis=true）
+      boot3       切到 Boot 3.2.4 + mybatis-spring-boot-starter 3.0.3 + Java 17 字节码
+    构件版本由 starsite.version 指定——与组件 reactor 版本不一致时依赖解析失败，即版本漂移告警。
+  -->
+  <groupId>com.starsite</groupId>
+  <artifactId>consumer-verify</artifactId>
+  <version>0.1.0</version>
+  <name>consumer-verify</name>
+  <description>消费方端到端验证：七组件在全新工程中装配并断言行为（Boot 2.7/3.2 × JDK 8/21 × 有无 Redis 依赖）</description>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <starsite.version>0.3.0</starsite.version>
+    <boot.version>2.7.18</boot.version>
+    <mybatis.starter.version>2.3.2</mybatis.starter.version>
+    <maven.compiler.source>1.8</maven.compiler.source>
+    <maven.compiler.target>1.8</maven.compiler.target>
+  </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-dependencies</artifactId>
+        <version>${boot.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <dependencies>
+    <!-- 全部七组件 starter -->
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-sequence-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-lock-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-async-command-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-schedule-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-idempotent-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-quota-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.xp.starsite</groupId>
+      <artifactId>starsite-tuner-spring-boot-starter</artifactId>
+      <version>${starsite.version}</version>
+    </dependency>
+
+    <!-- 消费方自有依赖（"有 MySQL"路径：Web + JDBC + MyBatis；库换成 H2 内存库便于零依赖复现） -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-jdbc</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.h2database</groupId>
+      <artifactId>h2</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.mybatis.spring.boot</groupId>
+      <artifactId>mybatis-spring-boot-starter</artifactId>
+      <version>${mybatis.starter.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <profiles>
+    <!-- 追加 Redis 依赖：src/test-with-redis 下的用例验证 Redis 形态装配 -->
+    <profile>
+      <id>with-redis</id>
+      <dependencies>
+        <dependency>
+          <groupId>org.springframework.data</groupId>
+          <artifactId>spring-data-redis</artifactId>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>build-helper-maven-plugin</artifactId>
+            <version>3.5.0</version>
+            <executions>
+              <execution>
+                <id>add-redis-test-sources</id>
+                <phase>generate-test-sources</phase>
+                <goals>
+                  <goal>add-test-source</goal>
+                </goals>
+                <configuration>
+                  <sources>
+                    <source>src/test-with-redis/java</source>
+                  </sources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+    <!-- Boot 3.2.x + Java 17 字节码（兼容性验证；构建需 JDK 17+） -->
+    <profile>
+      <id>boot3</id>
+      <properties>
+        <boot.version>3.2.4</boot.version>
+        <mybatis.starter.version>3.0.3</mybatis.starter.version>
+        <maven.compiler.release>17</maven.compiler.release>
+      </properties>
+    </profile>
+  </profiles>
+</project>
