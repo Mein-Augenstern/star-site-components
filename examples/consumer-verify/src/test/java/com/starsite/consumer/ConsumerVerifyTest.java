@@ -46,10 +46,6 @@ class ConsumerVerifyTest {
     @Autowired
     private AsyncCommandClient asyncCommandClient;
 
-    /** 验证用执行器 */
-    @Autowired
-    private EchoExecutor echoExecutor;
-
     /** 定时任务 */
     @Autowired
     private ScheduleClient scheduleClient;
@@ -111,16 +107,20 @@ class ConsumerVerifyTest {
         }
     }
 
-    /** async-command 端到端：提交 PENDING → 调度认领 → 执行器执行 → SUCCESS */
+    /**
+     * async-command 端到端：提交 PENDING → 调度认领 → 执行器执行 → SUCCESS。
+     *
+     * <p>断言的是命令的最终状态而不是"本实例的执行器执行了它"：Spring 测试会缓存先前
+     * 测试类的应用上下文（不关闭），它们与本上下文共用同一个库，其调度线程同样会认领
+     * 这条命令——这正是 COMPETING 模式的多实例分摊语义，执行方是谁并不确定。
+     */
     @Test
     void asyncCommandIsClaimedAndExecuted() throws Exception {
         AsyncCommand submitted = asyncCommandClient.submit("verify-echo", "order-1001",
                 "{\"amount\":1}");
         assertThat(submitted.getStatus()).isEqualTo(AsyncCommand.PENDING);
-        assertThat(echoExecutor.await("order-1001", 15, TimeUnit.SECONDS))
+        assertThat(awaitStatus(submitted.getId(), AsyncCommand.SUCCESS, 15, TimeUnit.SECONDS))
                 .as("调度线程应认领并执行该命令").isTrue();
-        AsyncCommand done = asyncCommandClient.findById(submitted.getId());
-        assertThat(done.getStatus()).isEqualTo(AsyncCommand.SUCCESS);
     }
 
     /** idempotent 端到端：首次执行落结果，同键重复请求回放首次结果（动作零执行） */
@@ -139,5 +139,27 @@ class ConsumerVerifyTest {
         assertThat(second.isReplayed()).isTrue();
         assertThat(second.getPayload()).isEqualTo("payload-1");
         assertThat(executions.get()).isEqualTo(1);
+    }
+
+    /**
+     * 轮询等待命令进入目标状态（状态来自存储，任一实例执行成功后可见）。
+     *
+     * @param id        命令 id
+     * @param expected  目标状态
+     * @param timeout   最长等待
+     * @param unit      时长单位
+     * @return true 限时内进入目标状态；false 超时
+     * @throws InterruptedException 等待中被中断
+     */
+    private boolean awaitStatus(Long id, String expected, long timeout, TimeUnit unit)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
+        while (System.nanoTime() < deadline) {
+            if (expected.equals(asyncCommandClient.findById(id).getStatus())) {
+                return true;
+            }
+            Thread.sleep(50L);
+        }
+        return false;
     }
 }
